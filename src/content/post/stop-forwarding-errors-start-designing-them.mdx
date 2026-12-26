@@ -1,107 +1,173 @@
 ---
-title: "Who Is This Error For?"
-description: "A missing file makes a Rust tool ignore its config. What did the code need to know, and what would help you track down the bug?"
+title: "Designing Rust Errors with exn"
+description: "A worker tries two queue servers. How do you keep both failures for the person debugging the problem and give the retry loop one error to handle?"
 tags:
   - Error Handling
 pubDate: 2026-01-04
 ---
 
-Imagine a command-line tool that looks for `project.toml` in the current directory. You can run it in an empty directory. If there's no config file, it uses the defaults.
-
-```rust
-let config = match load("project.toml") {
-    Ok(config) => config,
-    Err(e) if e.kind() == ErrorKind::NotFound => Config::default(),
-    Err(e) => return Err(e),
-};
-```
-
-This works for years. Then someone adds support for includes.
-
-```toml
-include = "team.toml"
-output = "build"
-```
-
-A teammate forgets to commit `team.toml`. On a fresh checkout the tool runs successfully and writes everything to `dist`.
-
-You open `project.toml`. It says `build`. You change it to `somewhere-else` and run the tool again. Still `dist`.
-
-How much of your afternoon would you spend on this before you thought to check the error handling?
-
-## Two readers
-
-The code that picked the defaults and the person running the tool both need to know which file was missing. They need very different answers.
-
-The code only needs to know whether `project.toml` itself was missing. The author of the tool has already decided what to do in that case.
-
-When I'm the one staring at `dist`, I want to know the name of the missing file, where the tool looked for it, and what made it look there. Maybe I forgot to check something in. Maybe the tool resolves relative paths against the wrong directory. I'm still figuring out what to do, and each detail can change my mind.
-
-We call both jobs error handling. Code needs to recognize a case someone planned for, and a person needs to figure out what went wrong this time.
-
-Those two jobs pull an API in opposite directions. For the machine, I want every way of spelling the same situation to collapse into one stable answer. For the person, I want to keep details I couldn't possibly have known to ask for when I wrote the caller.
-
-## The trouble with a better message
-
-Suppose we teach the loader to wrap each I/O error with the path it tried to read. We can finally print something useful. A caller can finally get at the path, too, if they're willing to do this.
-
-```rust
-Err(e) if e.to_string().starts_with("project.toml: not found") => {
-    Config::default()
-}
-```
-
-It's easy to laugh at this in a code review. It's harder to explain to the author where else they're supposed to get that information. The loader knows which read failed. The only place it chose to tell anyone was in a sentence.
-
-Now a perfectly reasonable change to print absolute paths breaks the first run of the tool in every empty directory.
-
-The original code made a subtler version of the same mistake. It used a proper, typed error kind. It even used it exactly as intended for a single file read. But once `load` could read several files, the caller was trying to infer which operation failed from a value that only said why it failed.
-
-You can go too far in the other direction, too. Give the loader a public error enum and it's tempting to add a variant for every interesting thing you might want to see in a bug report. Soon there's a `ReadInclude`, a `ParseInclude`, and a `ResolveIncludePath`. Every caller handles all three identically, and you still can't tell which of six includes failed.
-
-## Make the decision where you know the answer
-
-I'd move the check inside the loader, right up against the one read where absence has a special meaning.
-
-```rust
-fn load(path: &Path) -> Result<Option<Config>, LoadError> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(LoadError::read(path, e)),
-    };
-
-    parse_with_includes(path, &text).map(Some)
-}
-```
-
-The caller gets to choose its defaults.
-
-```rust
-let config = load(Path::new("project.toml"))?.unwrap_or_default();
-```
-
-The machine-readable part of the error ended up in the success case, as `Ok(None)`. We could just as well have kept a distinct `MissingProjectFile` error if some commands required a project. Either way, a missing `team.toml` can't trigger the defaults.
-
-The other half of the work happens as the failure travels back up. The file reader has the attempted path and the OS error. The parser has the include directive and its location. The command knows what the user was trying to do. Let each keep its part of the story in the error it passes up, then print it once at the command line.
+You give a background worker two addresses for the job queue. It prints one line and exits.
 
 ```text
-Could not build the project
-  project.toml:1 included "team.toml"
-  could not read /work/demo/team.toml
-  No such file or directory (os error 2)
+Error: Connection refused (os error 111)
 ```
 
-That second line earns its keep the day someone opens a bug saying, “I never asked your tool to read that file.”
+Which server refused the connection?
 
-When callers do need to branch on a failure, one error value can still serve both readers. In Rust, [exn](https://github.com/fast/exn) lets you expose a typed error at a module boundary while keeping the underlying errors as context. That gives you room to change the explanation without making callers follow a chain of causes to find out what to do.
+The second one, if you passed both addresses to [`TcpStream::connect`](https://doc.rust-lang.org/std/net/struct.TcpStream.html#method.connect). Rust tries each address in turn, and if they all fail, you get the last error.
 
-In fact, if a caller walks that chain looking for _any_ `io::Error` with kind `NotFound`, we've just put the original bug back.
+Did the first one refuse the connection too? Did it time out? Which address did we try first, anyway?
 
-## A question for code review
+By the time we get the error, it's too late to ask. Let's try the addresses ourselves and keep both failures with [**exn**](https://github.com/fast/exn), a Rust error handling library we build at FastLabs. Here's what the worker prints when it gives up.
 
-When someone proposes a new error variant, I like to ask them to show me the line of code that would do something different if we added it.
+```text
+Error: could not reach the job queue, at src/main.rs:35:30
+|-- connecting to 127.0.0.1:9001, at src/main.rs:11:30
+|   `-- Connection refused (os error 111), at src/main.rs:11:30
+`-- connecting to 127.0.0.1:9002, at src/main.rs:11:30
+    `-- Connection refused (os error 111), at src/main.rs:11:30
+```
 
-Sometimes they can point straight at the line. Great. Give that decision a name and test the distinction. Here I'd want two tests side by side. An empty directory should get the defaults, but a missing include should fail the build.
+Both refused. And if you were expecting the worker to connect to two different machines, you've probably spotted a more interesting problem. Why are both addresses pointing at localhost?
 
-Sometimes the answer is “I spent three hours figuring out which file it was.” That's a very good reason to change the error. Put the filename where they'll see it next time.
+## Who is this error for?
+
+I want the addresses in that report. I also want to be able to write the retry logic without looking at either of them.
+
+For this worker, we'll try once more if we couldn't connect to any of the configured servers. If we started with an empty list, we'll exit right away. Waiting a second won't put an address in the list.
+
+We knew exactly what question the code needed to answer when we wrote it. I didn't even think to ask about localhost until I saw the addresses.
+
+Before I design an error, I want to know who will read it. Code needs a few cases it can reliably tell apart. A person needs the details of this particular run.
+
+Return a bare `QueueError::Unavailable` and the next person on call has to add a `println!` and reproduce the failure. Put everything into a beautifully formatted string and sooner or later someone writes `err.to_string().contains("refused")`.
+
+It's easy to laugh at that in a code review. It's harder to explain to the author where else they're supposed to get the information if the only place we put it was in a sentence.
+
+With `exn`, the retry loop can match on a small enum at the root of the tree. Each connection attempt gets its own branch underneath. Let's build it.
+
+## Try exn with one connection
+
+I used `exn` 0.4 for this example, along with `thiserror` 2 to derive `Display` and `Error`. If you already have a type that implements `std::error::Error + Send + Sync + 'static`, you can use it directly with `exn`.
+
+```sh
+cargo new queue-check
+cd queue-check
+cargo add exn thiserror
+```
+
+Replace the contents of `src/main.rs` with the next three Rust snippets, leaving a blank line between them.
+
+```rust
+use std::net::{SocketAddr, TcpStream};
+
+use exn::{IteratorExt, Result, ResultExt};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+#[error("connecting to {0}")]
+struct ConnectError(SocketAddr);
+
+fn connect(addr: SocketAddr) -> Result<TcpStream, ConnectError> {
+    TcpStream::connect(addr).or_raise(|| ConnectError(addr))
+}
+```
+
+Importing `ResultExt` lets us call [`or_raise`](https://docs.rs/exn/0.4.0/exn/trait.ResultExt.html#tymethod.or_raise) directly on the `io::Result` from `TcpStream::connect`. On success, we get the stream back. On failure, `exn` calls the closure and puts our `ConnectError` above the original `io::Error`.
+
+The OS already told us why the connection failed. The one thing we could add here was the address. That's all `ConnectError` stores. There's no `source` field to wire up, and we never had to format the OS error into a string.
+
+Notice that the address and the OS error in the report both point to line 11. That's where `or_raise` captured them. I didn't have to pass in a file name or line number.
+
+The other import worth a look is [`exn::Result<T, E>`](https://docs.rs/exn/0.4.0/exn/type.Result.html). It's shorthand for `std::result::Result<T, exn::Exn<E>>`. In our case the `Err` holds an `Exn<ConnectError>`, which owns the tree and tells the compiler what type sits at the root.
+
+## Keep both failures
+
+At the next level up we know we're connecting to the job queue. We can give the retry loop exactly the two cases it needs.
+
+```rust
+#[derive(Debug, Error)]
+enum QueueError {
+    #[error("no queue servers configured")]
+    NoServers,
+    #[error("could not reach the job queue")]
+    Unavailable,
+}
+
+fn connect_queue(servers: &[SocketAddr]) -> Result<TcpStream, QueueError> {
+    if servers.is_empty() {
+        exn::bail!(QueueError::NoServers);
+    }
+
+    let mut failures = Vec::new();
+    for &addr in servers {
+        match connect(addr) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => failures.push(err),
+        }
+    }
+
+    Err(failures.into_iter().raise(QueueError::Unavailable))
+}
+```
+
+If there are no addresses, `exn::bail!` returns immediately with `QueueError::NoServers`. There's nothing underneath it. We never tried to open a socket.
+
+Otherwise we try each server. If the second one works, we return the stream and drop the first error. If both fail, [`IteratorExt::raise`](https://docs.rs/exn/0.4.0/exn/trait.IteratorExt.html#tymethod.raise) puts both failures under a new `QueueError::Unavailable` root.
+
+The first server refusing a connection didn't *cause* the second one to refuse it. That's why the two errors sit next to each other in the tree. Each has its own address and its own OS error.
+
+I like that a bare `connect(addr)?` won't compile here. It would give up on the first failure, skipping the second server. The compiler wants an `Exn<QueueError>` and we only have an `Exn<ConnectError>`. We have to decide what a failed connection means for the queue.
+
+## Decide when to retry
+
+Here's the last piece of `src/main.rs`.
+
+```rust
+fn main() -> Result<(), QueueError> {
+    let localhost = [127, 0, 0, 1];
+    let servers = [(localhost, 9001).into(), (localhost, 9002).into()];
+
+    let _stream = match connect_queue(&servers) {
+        Err(err) if matches!(*err, QueueError::Unavailable) => {
+            eprintln!("{err}. Retrying in one second.");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            connect_queue(&servers)?
+        }
+        result => result?,
+    };
+
+    println!("Connected");
+    Ok(())
+}
+```
+
+Run `cargo run --quiet` with both ports closed. On Linux you'll get the report at the top of this post, preceded by one line.
+
+```text
+could not reach the job queue. Retrying in one second.
+```
+
+That line and the full report use the same error type. Here's what each reader gets out of it.
+
+- `matches!(*err, QueueError::Unavailable)` checks the root. [`Exn<QueueError>`](https://docs.rs/exn/0.4.0/exn/struct.Exn.html) dereferences to `QueueError`, so the retry code can match on our enum directly.
+- `{err}` prints just the root's message. That's enough while the worker is still trying.
+- `{err:?}` prints the whole tree with source locations. Rust uses this debug format when `main` returns an error, which is how we got the report after the second pass failed.
+
+Try replacing the first two lines inside `main` with `let servers = [];` and run it again. The retry line disappears. So do the socket errors.
+
+## What if there's only one server?
+
+Most functions I write don't need a loop or a collection of errors. If the worker only ever connects to one address, the queue layer can be this small.
+
+```rust
+fn connect_primary(addr: SocketAddr) -> Result<TcpStream, QueueError> {
+    connect(addr).or_raise(|| QueueError::Unavailable)
+}
+```
+
+It's the same `or_raise` we used on the standard library's `io::Result`. This time it puts a new root on an existing tree. The caller still gets a `QueueError` to match on, and the report still has the address and the OS error.
+
+That's where I'd start with `exn` in an existing project. Find a log line that made you add a `println!` and run the program again. Put that missing detail in an `or_raise` closure where you still have it, then print the error with `eprintln!("{err:?}")` where you handle it.
+
+[exn on GitHub](https://github.com/fast/exn) · [API reference](https://docs.rs/exn/0.4.0/exn/) · [More examples](https://github.com/fast/exn/tree/main/examples/src)
