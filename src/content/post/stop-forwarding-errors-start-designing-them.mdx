@@ -5,359 +5,126 @@ tags:
 pubDate: 2026-01-04
 ---
 
-It's 3am. Production is down. You're staring at a log line that says:
+It's 3 a.m. A production alert wakes you up. You open the logs and find a single clue.
 
 ```text
-Error: serialization error: expected ',' or '}' at line 3, column 7
+Error: expected `,` or `}` at line 3 column 7
 ```
 
-You know JSON is broken. But you have zero idea *why*, *where*, or *who* caused it. Was it the config loader? The user API? The webhook consumer?
+“Line 3 of *what*?” you ask.
 
-The error has successfully bubbled up through 20 layers of your stack, preserving its original message perfectly, yet losing every scrap of meaning along the way.
+“Column 7,” the log helpfully replies.
 
-We have a name for this. We call it "Error Handling." But in reality, it's just **Error Forwarding**. We treat errors like hot potatoes--catch them, wrap them (maybe), and throw them up the stack as fast as possible.
+## What It Means to Handle an Error
 
-You add a `println!`, restart the service, wait for the bug to reproduce. It's going to be a long night.
+The config loader should have told you it was parsing `config/routes.json`. With the file path, that line number is actually useful.
 
-As noted in a [detailed analysis of error handling in a large Rust project](https://bugenzhao.com/2024/04/24/error-handling-1/):
+The service only needed to know that the reload failed. It could keep using the last good config regardless of where the parser got stuck.
 
-> "There're tons of opinionated articles or libraries promoting their best practices, leading to an epic debate that never ends. We were all starting to notice that there was something wrong with the error handling practices, but pinpointing the exact problems is challenging."
+We call both of these things *error handling*, but they serve different purposes.
 
----
+- **Control flow** is how a program decides what to do next. It might keep running, reject a request, or stop altogether.
+- **Diagnosis** is how a person figures out what went wrong and where to look.
 
-## What's Wrong with Current Practices
+In Rust, we often conflate the two. We wrap a dependency's error, pass it up the stack with `?`, and expect it to serve both purposes. This kind of *error forwarding* can leave the caller digging through library internals and the person on call guessing what the application was doing.
 
-### The `std::error::Error` Trait: A Noble but Flawed Abstraction
+We can design the two parts of a single error separately. The caller gets fields or methods that answer its questions directly. Each function along the way adds what it was trying to do, building up a report for the person investigating the failure.
 
-The standard `Error` trait is built around `source()`: one error optionally points to another. That matches a lot of failures.
+## What the Caller Needs
 
-But some of the nastiest problems aren’t a single line of causality. Validation can fail in five places at once. A batch operation can partially succeed. Timeouts can come with partial results. Those want something closer to a set or a tree of causes, not a single chain.
+I start by asking which failures would make the caller do something different. Those are the distinctions worth putting in the error type.
 
-### Backtraces: Expensive Medicine for the Wrong Disease
+I ran two queries against SQLite. One failed because the database was locked. The other failed because I misspelled a column name. Waiting a second might help with the lock. It won't fix my spelling.
 
-Rust's `std::backtrace::Backtrace` was meant to improve error observability. It's better than nothing. But they have serious limitations:
+I'd used `thiserror` to [group failures by where they came from](https://mmapped.blog/posts/12-rust-error-handling), so both came back as `query failed`. My retry loop needed to know whether the database was busy.
 
-**In async code, they can be noisy or misleading.** Your backtrace will contain [49 stack frames, of which 12 are calls to `GenFuture::poll()`](https://github.com/rust-lang/rust/issues/74779). The [Async Working Group notes](https://rust-lang.github.io/wg-async/design_docs/async_stack_traces.html) that suspended tasks are invisible to traditional stack traces.
+I added an `is_busy()` method to the error. Now the loop can ask that question directly, and only the database client needs to understand SQLite's error codes.
 
-**They only show the origin, not the path.** A backtrace tells you where the error was *created*, not the logical path it took through your application. It won't tell you "this was the request handler for user X, calling service Y, with parameters Z."
+Sometimes the caller has several choices. An app can use defaults when an optional settings file is missing, or try again later when the storage service asks it to slow down. A permission error is worth reporting. Silently using defaults would ignore someone's settings.
 
-**Capturing backtraces is expensive.** The standard library documentation acknowledges: "Capturing a backtrace can be a quite expensive runtime operation."
-
-### The Provide/Request API: Overengineering in Action
-
-The [Provider API (RFC 3192)](https://github.com/rust-lang/rust/issues/96024) and [generic member access (RFC 2895)](https://github.com/rust-lang/rfcs/pull/2895) add dynamic type-based data access to errors:
+[Apache OpenDAL](https://github.com/apache/opendal/pull/977) tells the caller what went wrong and whether the failure is temporary. That's enough to make all three decisions.
 
 ```rust
-fn provide<'a>(&'a self, request: &mut Request<'a>) {
-    request.provide_ref::<Backtrace>(&self.backtrace);
+match err.kind() {
+    ErrorKind::NotFound => use_defaults(),
+    ErrorKind::RateLimited if err.is_temporary() => retry_later(),
+    _ => return Err(err),
 }
 ```
 
-The unstable `Provide`/`Request` API represents the latest attempt to make errors more flexible. The idea: errors can dynamically provide typed context (like HTTP status codes or backtraces) that callers can request at runtime. In practice, it introduces new problems:
+This division of work holds whether the file lives on disk or in S3. The storage library knows the file is missing. Only the app knows it's optional.
 
-**Unpredictability**: Your error *might* provide an HTTP status code. Or it might not. You won't know until runtime.
+## What the Person on Call Needs
 
-**Complexity**: The API is subtle enough that [LLVM struggles to optimize multiple provide calls](https://github.com/rust-lang/rfcs/pull/3192#issuecomment-1018020335).
+For diagnosis, I want to know exactly what the program was doing when it failed. The settings loader could decide to report a permission error without looking at the file path. The path was the first thing I looked for in the log.
 
-Most of the time, a boring struct with named fields is still the thing you want.
+The easiest time to record a detail is while you still have it. A database client can tell me the connection failed. The function looking up a user can add the user ID. The background worker running the lookup can add the task ID. I get the whole story without having to teach the database client what a task is.
 
-### `thiserror`: Categorizing by Origin, Not by Action
+### Making Context Easy to Add
 
-`thiserror` makes it easy to define error enums:
+The trouble is remembering to do it. With `anyhow`, I used `.with_context()` to distinguish two identical JSON errors. I could tell immediately whether the bad data came from a user's database record or an API response. If I forget that call, a bare `?` compiles just as well.
+
+With [exn](https://github.com/fast/exn), I can use the return type as a reminder. A user lookup promises to return a `QueryError`. If the database client hands it a `ConnectionError`, Rust makes me decide how to turn one into the other. That's a natural place to add the user ID while keeping the connection failure as the cause.
 
 ```rust
-#[derive(Debug, thiserror::Error)]
-pub enum DatabaseError {
-    #[error("connection failed: {0}")]
-    Connection(#[from] ConnectionError),
-    #[error("query failed: {0}")]
-    Query(#[from] QueryError),
-    #[error("serialization failed: {0}")]
-    Serde(#[from] serde_json::Error),
+pub fn fetch_user(id: u64) -> exn::Result<User, QueryError> {
+    db::query(id).or_raise(|| QueryError(format!("fetch user {id}")))
 }
 ```
 
-This looks reasonable. But notice how this common practice categorizes errors: by origin, not by what the caller can do about it.
+I still have to decide which details are useful. If a helper has nothing to add and returns the same error type, a plain `?` is fine.
 
-When you receive a `DatabaseError::Query`, what should you do? Retry? Report raw SQL to the user? The error doesn't tell you. It just tells you which dependency failed.
+### When Failures Are Independent
 
-As one blogger [aptly put it](https://mmapped.blog/posts/12-rust-error-handling): "This error type does not tell the caller what problem you are solving but how you solve it."
+When several things go wrong at once, each failure deserves its own explanation. Rust's [`Error::source()`](https://doc.rust-lang.org/std/error/trait.Error.html#method.source) follows a single chain of causes. A tree lets us keep a separate branch for each failure.
 
-### `anyhow`: So Convenient You'll Forget to Add Context
+In one batch I ran, a task couldn't connect to the database. Another received a webhook with a missing field. Only the first was worth retrying. The second needed corrected data. Both failures appear in the same exn report.
 
-`anyhow` takes the opposite approach: type erasure. Just use `anyhow::Result<T>` everywhere and propagate with `?`. No more enum variants, no more `#[from]` annotations.
+```text
+failed to finish batch 91, at src/batch.rs:14:29
+|-- failed to execute task 7829, at src/executor.rs:15:41
+|   `-- failed to fetch user 42, at src/users.rs:9:19
+|       `-- Connection refused (os error 111), at src/client.rs:19:32
+`-- failed to execute task 7834, at src/executor.rs:21:44
+    `-- missing field `event` at line 1 column 10, at src/webhook.rs:11:25
+```
 
-The problem is that it's *too* convenient.
+The source locations tell me where to look in the code. Even a full [backtrace](https://doc.rust-lang.org/std/backtrace/index.html) would leave me guessing which user was affected if the lookup hadn't recorded the ID.
+
+## Using the Same Error for Both Jobs
+
+The caller should be able to make its decision without searching the diagnostic report. A retry loop that looks for a connection failure anywhere in the tree might rerun the entire batch.
+
+I'd put the IDs of the retryable tasks on the outermost error, the *root* of the tree. The loop can read them directly. I can then add more detail to the report without changing which tasks get retried.
+
+For a single operation, a yes or no might be enough. When a document fails to save, the editor reads one field on the root error to decide whether to offer a **Retry** button. It sends the whole [exn report](https://docs.rs/exn/0.4.0/exn/struct.Exn.html) to the log.
 
 ```rust
-fn process_request(req: Request) -> anyhow::Result<Response> {
-    let user = db.get_user(req.user_id)?;
-    let data = fetch_external_api(user.api_key)?;
-    let result = compute(data)?;
-    Ok(result)
-}
-```
-
-Every `?` is a missed opportunity to add context. What was the user ID? What API were we calling? What computation failed? The error knows none of this.
-
-The `anyhow` documentation encourages using `.context()` to add information. But `.context()` is optional--the type system doesn't require it. And "I'll add context later" is the easiest lie to tell yourself.
-
----
-
-## The Problem: Error Handling Without Purpose
-
-Consider this common pattern in Rust codebases:
-
-```rust
-#[derive(thiserror::Error, Debug)]
-pub enum ServiceError {
-    #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
-    #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
-    #[error("serialization error: {0}")]
-    Serde(#[from] serde_json::Error),
-    // ... ten more variants
-}
-```
-
-It looks neat, well-structured, and it compiles. But pause and ask:
-
-- If you are holding a `DatabaseError::Query`, is it retryable? Should you show the raw SQL error to users? The error type doesn't help answer these questions.
-
-- When debugging, does "serialization error: expected `,` or `}`" tell you which request, which field, which code path led here?
-
-This is the fundamental disconnect in how we think about error handling. We focus on *propagating* errors exactly, on making the types line up. But we forget that errors are messages--messages that will eventually be read by either a machine trying to recover, or a human trying to debug.
-
-## The "Library vs Application" Myth
-
-You've probably heard the conventional wisdom: *"Use `thiserror` for libraries, `anyhow` for applications."*
-
-It's a nice, simple rule, just not quite right. As [Luca Palmieri notes](https://lpalmieri.com/posts/error-handling-rust/): "It is not the right framing. You need to reason about intent."
-
-The real question isn't whether you're writing a library or an application. The real question is: **what do you expect the caller to do with this error?**
-
-## Two Audiences, Two Needs
-
-| Audience | Goal | Needs |
-|----------|------|-------|
-| **Machines** | Automated recovery | Flat structure, clear error kinds, predictable codes |
-| **Humans** | Debugging | Rich context, call path, business-level information |
-
-Most error handling designs optimize for neither. They optimize for *the compiler*.
-
-### For Machines: Flat, Actionable, Kind-Based
-
-When errors need to be handled programmatically, complexity is the enemy. Your retry logic doesn't want to traverse a nested error chain checking for specific variants. It wants to ask: `is_retryable()?`
-
-[Apache OpenDAL's error design](https://github.com/apache/opendal/pull/977) shows one way to do this:
-
-```rust
-pub struct Error {
-    kind: ErrorKind,
-    message: String,
-    status: ErrorStatus,
-    operation: &'static str,
-    context: Vec<(&'static str, String)>,
-    source: Option<anyhow::Error>,
-}
-
-pub enum ErrorKind {
-    NotFound,
-    PermissionDenied,
-    RateLimited,
-    // ... categorized by what the caller CAN DO
-}
-
-pub enum ErrorStatus {
-    Permanent,   // Don't retry
-    Temporary,   // Safe to retry
-    Persistent,  // Was retried, still failing
-}
-```
-
-Then the call site stays straightforward:
-
-```rust
-match result {
-    Err(e) if e.kind() == ErrorKind::RateLimited && e.is_temporary() => {
-        sleep(Duration::from_secs(1)).await;
-        retry().await
-    }
-    Err(e) if e.kind() == ErrorKind::NotFound => {
-        create_default().await
-    }
-    Err(e) => return Err(e),
-    Ok(v) => v,
-}
-```
-
-A few things to note:
-
-**ErrorKind is categorized by response, not origin.** `NotFound` means "the thing doesn't exist, don't retry." `RateLimited` means "slow down and try again." The caller doesn't need to know whether it was an S3 404 or a filesystem ENOENT--they need to know what to do about it.
-
-**ErrorStatus is explicit.** Instead of guessing retryability from error types, it's a first-class field. Services can mark errors as temporary when they know a retry might help.
-
-**One Error type per library.** Instead of scattering error enums across modules, a single flat structure keeps things simple. The `context` field provides all the specificity you need without type proliferation.
-
-No more traversing error chains, no more guessing from error types. Just ask the error directly.
-
-### For Humans: Low-Friction Context Capture
-
-The biggest enemy of good error context isn't capability--it's friction. If adding context is annoying, developers won't do it.
-
-The [exn](https://github.com/fast/exn) library (294 lines of Rust, zero dependencies) demonstrates one approach: errors form a *tree* of frames, each automatically capturing its source location via `#[track_caller]`. Unlike linear error chains, trees can represent multiple causes--useful when parallel operations fail or validation produces multiple errors.
-
-The key ingredients:
-
-**Automatic location capture.** Instead of expensive backtraces, use `#[track_caller]` to capture file/line/column at **zero cost**. Every error frame should know where it was created.
-
-**Ergonomic context addition.** The API for adding context should be so natural that *not* adding it feels wrong:
-
-```rust
-fetch_user(user_id)
-    .or_raise(|| AppError(format!("failed to fetch user {user_id}")))?;
-```
-
-Compare this to `thiserror`, where adding the same context requires defining a new variant and manual wrapping:
-
-```rust
-#[derive(thiserror::Error, Debug)]
-pub enum AppError {
-    #[error("failed to fetch user {user_id}: {source}")]
-    FetchUser {
-        user_id: String,
-        #[source]
-        source: DbError,
-    },
-    // ... one variant per call site that needs context
-}
-
-fn fetch_user(user_id: &str) -> Result<User, AppError> {
-    db.query(user_id).map_err(|e| AppError::FetchUser {
-        user_id: user_id.to_string(),
-        source: e,
-    })?
-}
-```
-
-**Enforce context at module boundaries.** This is where exn differs critically from `anyhow`. With `anyhow`, every error is erased to `anyhow::Error`, so you can always use `?` and move on--the type system won't stop you. The context methods exist, but *nothing* prevents you from ignoring them.
-
-exn takes a different approach: `Exn<E>` preserves the outermost error type. If your function returns `Result<T, Exn<ServiceError>>`, you can't directly `?` a `Result<U, Exn<DatabaseError>>`--the types don't match. The compiler *forces* you to call `or_raise()` and provide a `ServiceError`, which is exactly the moment you should be adding context about what your module was trying to do.
-
-```rust
-// This won't compile--type mismatch forces you to add context
-pub fn fetch_user(user_id: &str) -> Result<User, Exn<ServiceError>> {
-    let user = db.query(user_id)?;  // Error: expected Exn<ServiceError>, found Exn<DbError>
-    Ok(user)
-}
-
-// You must provide context at the boundary
-pub fn fetch_user(user_id: &str) -> Result<User, Exn<ServiceError>> {
-    let user = db.query(user_id)
-        .or_raise(|| ServiceError(format!("failed to fetch user {user_id}")))?;  // Now it compiles
-    Ok(user)
-}
-```
-
-The type system becomes your ally: it won't let you be lazy at module boundaries.
-
-In practice:
-
-```rust
-pub async fn execute(&self, task: Task) -> Result<Output, ExecutorError> {
-    let make_error = || ExecutorError(format!("failed to execute task {}", task.id));
-
-    let user = self.fetch_user(task.user_id)
-        .await
-        .or_raise(make_error)?;
-
-    let result = self.process(user)
-        .or_raise(make_error)?;
-
-    Ok(result)
-}
-```
-
-Every `?` has context. When this fails at 3am, instead of the cryptic `serialization error`, you see:
-
-```
-failed to execute task 7829, at src/executor.rs:45:12
-|
-|-> failed to fetch user "John Doe", at src/executor.rs:52:10
-|
-|-> connection refused, at src/client.rs:89:24
-```
-
----
-
-## Putting It Together
-
-In real systems, you often need both: machine-readable errors for automated recovery, and human-readable context for debugging. The pattern: use a flat, kind-based error type (like Apache OpenDAL's) for the structured data, and wrap it in a context-tracking mechanism for propagation.
-
-```rust
-// Machine-oriented: flat struct with status
-pub struct StorageError {
-    pub status: ErrorStatus,
-    pub message: String,
-}
-
-// Human-oriented: propagate with context at each layer
-pub async fn save_document(doc: Document) -> Result<(), Exn<StorageError>> {
-    let data = serialize(&doc)
-        .or_raise(|| StorageError::permanent("serialization failed"))?;
-
-    storage.write(&doc.path, data)
-        .await
-        .or_raise(|| StorageError::temporary("write failed"))?;
-
-    Ok(())
-}
-```
-
-At the boundary, walk the error tree to find the structured error:
-
-```rust
-// Extract a typed error from anywhere in the tree
-fn find_error<T>(exn: &Exn<impl Error>) -> Option<&T> {
-    fn walk<T>(frame: &Frame) -> Option<&T> {
-        if let Some(e) = frame.as_any().downcast_ref::<T>() {
-            return Some(e);
-        }
-        frame.children().iter().find_map(walk)
-    }
-    walk(exn.as_frame())
-}
-
-match save_document(doc).await {
-    Ok(()) => Ok(()),
-    Err(report) => {
-        // For humans: log the full context tree
-        log::error!("{:?}", report);
-
-        // For machines: find and handle the structured error
-        if let Some(err) = find_error::<StorageError>(&report) {
-            if err.status == ErrorStatus::Temporary {
-                return queue_for_retry(report);
-            }
-            return Err(map_to_http_status(err.kind));
-        }
-        Err(StatusCode::INTERNAL_SERVER_ERROR)
+if let Err(report) = save_document(store, doc).await {
+    eprintln!("{report:?}");
+    if report.temporary {
+        offer_retry();
     }
 }
 ```
 
-You do have to walk the tree—but compare that to the Provide/Request API. Here you’re searching for a concrete type, like `StorageError`: it has named fields, it’s documented, and your IDE can autocomplete it. No guesswork, no runtime surprises—just a well-defined struct you can understand and maintain.
+When I made `notes.json` read-only, the log named the file and explained the permission problem. The editor skipped the retry prompt. When a local test server rate-limited the write, the same code offered a retry.
 
----
+That's why I find [Luca Palmieri's advice to start with intent](https://lpalmieri.com/posts/error-handling-rust/) more useful than the usual rule of thumb to use `thiserror` for libraries and `anyhow` for applications. Here, the two uses of the error are one line apart in the same function.
 
-## Closing thought
+## Back to Line 3
 
-Propagating errors is easy in Rust. Explaining them is the part we tend to postpone.
+Sometimes the fact that an operation failed is all the caller needs. Our service keeps the current config until a new one parses successfully. I had the loader add the file path and the outcome of the reload to the report, then gave it the same broken file.
 
-Next time you return a `Result`, take 30 seconds to ask: “If this fails in production, what would I wish the log said?” Then make it say that.
+```text
+config reload failed, keeping the previous config, at src/config.rs:31:10
+|-- failed to parse config/routes.json, at src/config.rs:30:10
+`-- expected `,` or `}` at line 3 column 7, at src/config.rs:20:25
+```
 
-## Resources
+This time I knew the service was still running on the previous config. I opened `config/routes.json` and found the missing comma after `"port": 8080` on line 2. I put it back and the reload succeeded.
+
+## Further Reading
 
 - [OpenDAL Error Design RFC](https://github.com/apache/opendal/pull/977)
 - [OpenDAL's Error Handling Practices](https://xuanwo.io/en-us/reports/2022-46/)
