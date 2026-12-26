@@ -5,303 +5,138 @@ tags:
 pubDate: 2025-07-24
 ---
 
-## TL;DR
+One of our users brought down [ScopeDB](https://www.scopedb.io/blog/manage-observability-data-in-petabytes), our Rust database, with a single SQL query.
 
-Recursive algorithms in Rust can easily cause stack overflows that crash your program:
-
-```rust
-fn tree_depth(node: &TreeNode) -> usize {
-    match node {
-        TreeNode::Leaf => 1,
-        TreeNode::Branch(left, right) => {
-            1 + tree_depth(left).max(tree_depth(right))
-        }
-    }
-}
-
-// This panics: thread 'main' panicked at 'stack overflow'
-let deep_tree = create_deep_tree(100000);
-println!("{}", tree_depth(&deep_tree));
+```sql
+select 1 + 1 + 1 ......
 ```
 
-[StackSafe](https://github.com/fast/stacksafe) solves this by automatically growing the stack in recursive functions and data structures. Just add `#[stacksafe]` and your code works without crashes:
+Our parser read the first three terms as `(1 + 1) + 1`. Each additional `+ 1` made the expression tree one level deeper. One thread ran out of stack space, and [Rust aborted the entire process](https://github.com/rust-lang/rust/blob/1.88.0/library/std/src/sys/pal/unix/stack_overflow.rs#L92-L102).
 
-```rust
-use stacksafe::stacksafe;
+Rejecting deep trees in the parser would have caught this query. But we also built deep trees *after* parsing, when we turned flat `IN` lists into chains of `OR` expressions.
 
-#[stacksafe]  // Add attribute to recursive functions
-fn tree_depth(node: &TreeNode) -> usize {
-    match node {
-        TreeNode::Leaf => 1,
-        TreeNode::Branch(left, right) => {
-            1 + tree_depth(left).max(tree_depth(right))
-        }
-    }
-}
+## A one-line fix for the evaluator
 
-// No panic, works perfectly!
-let deep_tree = create_deep_tree(100000);
-println!("{}", tree_depth(&deep_tree));
-```
+We can reproduce the problem with just numbers and addition. A recursive evaluator has to work out the sum on the left before it can add the last `1`. By the time it reaches the first `1`, there's a call waiting on the stack for every `+`.
 
-`StackSafe` is being used in production by products like [ScopeDB](https://www.scopedb.io/blog/manage-observability-data-in-petabytes), where it helps trace and debug petabyte-scale observability data workloads.
+Our first fix was to put [`#[recursive::recursive]`](https://docs.rs/recursive/latest/recursive/) on `eval`.
 
-## The Stack Overflow Problem
-
-Recursive algorithms are elegant and intuitive, but they come with a fundamental limitation: stack overflow. Consider another common scenario:
-
-```rust
-// JSON parsing - will crash on deeply nested JSON
-fn parse_value(tokens: &mut TokenStream) -> JsonValue {
-    match tokens.peek() {
-        Token::LeftBrace => parse_object(tokens),  // Recursive call
-        Token::LeftBracket => parse_array(tokens), // Recursive call
-        _ => parse_primitive(tokens),
-    }
-}
-```
-
-A sufficiently deep structure will cause your program to crash with `stack overflow`, and there's no clean way to predict or handle this in standard Rust.
-
-## Existing Solutions
-
-### Manual Transformation to Iterative Code
-
-The most common approach is rewriting recursive algorithms as loops with explicit stacks:
-
-```rust
-fn parse_value_iterative(tokens: &mut TokenStream) -> JsonValue {
-    let mut stack = vec![ParseState::ParseValue];
-    let mut results = Vec::new();
-    
-    while let Some(state) = stack.pop() {
-        match state {
-            ParseState::ParseValue => {
-                match tokens.peek() {
-                    Token::LeftBrace => {
-                        stack.push(ParseState::ParseObject(HashMap::new()));
-                    }
-                    Token::LeftBracket => {
-                        stack.push(ParseState::ParseArray(Vec::new()));
-                    }
-                    _ => {
-                        results.push(parse_primitive(tokens));
-                    }
-                }
-            }
-            ParseState::ParseObject(mut obj) => {
-                // Complex state management for nested objects...
-            }
-            ParseState::ParseArray(mut arr) => {
-                // Complex state management for nested arrays...
-            }
-        }
-    }
-    
-    results.pop().unwrap()
-}
-```
-
-This approach works for simple cases but becomes extremely complex or impossible when any of these conditions apply:
-
-1. The algorithm transforms data structures rather than just evaluating them (e.g., optimizing an AST)
-2. Multiple recursive calls need to be coordinated (e.g., tree balancing algorithms)
-3. The algorithm doesn't fit the tail-recursion pattern
-
-### Lower-Level Crates: `stacker` and `recursive`
-
-- [stacker](https://crates.io/crates/stacker): Provides low-level stack growth mechanisms
-- [recursive](https://crates.io/crates/recursive): Provides macro `#[recursive]` to ease the application of `stacker`
-
-**Limitations**:
-
-- You must carefully not leaving any recursive functions not annotated with `#[recursive]`
-- Derived traits like `Debug`, `Clone`, and `Drop` on deeply nested structures still cause stack overflow, you must manually implement all traits with stack protection:
-
-```rust
-#[derive(Clone, Debug)]
-enum Tree {
-    Leaf(i32),
-    Node(Box<Tree>, Box<Tree>),
+```rust {7}
+#[derive(Clone, PartialEq)]
+enum Expr {
+    Number(i64),
+    Add(Box<Expr>, Box<Expr>),
 }
 
 #[recursive::recursive]
-fn create_deep_tree(depth: usize) -> Tree {
-    if depth == 0 {
-        Tree::Leaf(42)
-    } else {
-        Tree::Node(
-            Box::new(create_deep_tree(depth - 1)),
-            Box::new(Tree::Leaf(0))
-        )
-    }
-}
-
-let deep_tree = create_deep_tree(10000);
-let cloned = deep_tree.clone();  // Stack overflow: derived Clone is recursive!
-println!("{:?}", cloned);        // Stack overflow: derived Debug is recursive!
-// Stack overflow when `deep_tree` is dropped: derived Drop is recursive!
-```
-
-## `StackSafe`: The Complete Solution
-
-`StackSafe` addresses both recursive functions and recursive data structures with a simple, unified approach.
-
-### Recursive Functions Made Safe
-
-Transform any recursive function by adding `#[stacksafe]`:
-
-```rust
-use stacksafe::stacksafe;
-
-#[stacksafe]
-fn fibonacci(n: u64) -> u64 {
-    match n {
-        0 | 1 => n,
-        _ => fibonacci(n - 1) + fibonacci(n - 2),
-    }
-}
-
-#[stacksafe]
-fn evaluate_ast(expr: &Expr) -> i32 {
+fn eval(expr: &Expr) -> i64 {
     match expr {
         Expr::Number(n) => *n,
-        Expr::Add(left, right) => evaluate_ast(left) + evaluate_ast(right),
-        Expr::Multiply(left, right) => evaluate_ast(left) * evaluate_ast(right),
+        Expr::Add(left, right) => eval(left) + eval(right),
     }
 }
 ```
 
-### Recursive Data Structures Made Safe
+The attribute uses [stacker](https://docs.rs/stacker/latest/stacker/fn.maybe_grow.html) to check the remaining stack space each time we enter `eval`. If we're running low, it continues on a fresh stack segment.
 
-Wrap recursive fields with `StackSafe<T>` for automatic stack-safe trait implementations:
+We built a sum of 50,000 ones in a loop and ran the test on a thread with a 256 KiB stack.
 
-```rust
-use stacksafe::{stacksafe, StackSafe};
-
-#[derive(Debug, Clone, PartialEq)]  // All traits are automatically stack-safe!
-enum BinaryTree {
-    Leaf(i32),
-    Node {
-        value: i32,
-        left: StackSafe<Box<BinaryTree>>,
-        right: StackSafe<Box<BinaryTree>>,
-    },
+```rust {5-6}
+let mut expr = Expr::Number(1);
+for _ in 1..50_000 {
+    expr = Expr::Add(Box::new(expr), Box::new(Expr::Number(1)));
 }
-
-// All operations work safely on arbitrarily deep trees:
-let deep_tree = create_deep_tree(100000);
-let cloned = deep_tree.clone();           // No stack overflow
-let are_equal = deep_tree == cloned;      // No stack overflow
-println!("{:?}", deep_tree);              // No stack overflow
-drop(deep_tree);                          // No stack overflow
+assert_eq!(eval(&expr), 50_000);
+drop(expr);
 ```
 
-### Debug-Time Safety Checks
+`eval` returned 50,000. **The process aborted while freeing the tree.**
 
-`StackSafe<T>` exposes the wrapped value through Rust's `Deref` trait, allowing transparent access to the underlying data. What's more, it includes an important safety mechanism: in debug builds, it checks whether the current function is properly annotated with `#[stacksafe]` whenever you access the wrapped value.
+## The recursion Rust generates
 
-```rust
-fn unsafe_tree_sum(tree: &BinaryTree) -> i32 {
-    match tree {
-        BinaryTree::Leaf(value) => *value,
-        BinaryTree::Node { value, left, right } => {
-            // This will panic in debug builds:
-            // "StackSafe should only be accessed within a stack-safe context"
-            // Missing #[stacksafe] annotation!
-            value + unsafe_tree_sum(left) + unsafe_tree_sum(right)
-        }
+Even without an explicit call to `drop`, the process crashed as soon as `expr` went out of scope. Rust still had to drop both sides of the last `+`. The left side was itself an addition, so freeing it took us all the way back down the tree.
+
+`expr.clone()` overflowed too. Copying a sum means copying both operands. We'd asked Rust to generate that code with `#[derive(Clone)]`, so we had no `clone` method to annotate.
+
+Writing `Clone` and `PartialEq` by hand looks reasonable for an enum with two variants. Our real one had 15. Adding a field would mean revisiting every implementation, and an equality check that forgets to compare the right operand compiles just fine.
+
+## A stack check for each child
+
+The code Rust generates for `Clone` calls `left.clone()` and `right.clone()`. Putting a stack check inside those two calls would let us keep `#[derive(Clone)]` on `Expr`.
+
+So we wrapped each `Box<Expr>` in a newtype called `Recursive<Expr>`. We wrote `Clone` and `PartialEq` once for `Recursive<T>` and put `#[recursive::recursive]` on both methods.
+
+We tried putting the same attribute on an empty `Drop::drop` and letting Rust free the box as usual. The test still crashed. Rust [drops a struct's fields](https://doc.rust-lang.org/reference/destructors.html) *after* `Drop::drop` returns. By then, the extra stack space is gone.
+
+[`ManuallyDrop`](https://doc.rust-lang.org/std/mem/struct.ManuallyDrop.html) stops Rust from dropping the box automatically. That let us drop it exactly once, inside the annotated method.
+
+```rust {3,6,8}
+use std::mem::ManuallyDrop;
+
+struct Recursive<T>(ManuallyDrop<Box<T>>);
+
+impl<T> Drop for Recursive<T> {
+    #[recursive::recursive]
+    fn drop(&mut self) {
+        unsafe { ManuallyDrop::drop(&mut self.0) }
     }
+}
+```
+
+Dropping an addition frees both children. Each one enters its own annotated `drop`, so we get a fresh stack check at every level.
+
+The wrapper also implements [`Deref<Target = T>`](https://doc.rust-lang.org/std/ops/trait.Deref.html). Rust can turn a `&Recursive<Expr>` into an `&Expr` for us, so we could still write `eval(left)`.
+
+## Catching a missing attribute in a small test
+
+The wrapper took care of the code Rust generated. We still had to spot recursion in our own functions. Even a getter could recurse. Most branches of `get_type()` just returned a field. Two of them asked a child for its type.
+
+We ended up annotating 26 functions across 15 files. Every new helper meant asking a reviewer to trace its calls. If we missed an attribute, the code would compile and a whole suite of small queries could still pass.
+
+Could a test as small as `1 + 1` catch the mistake? Even for that tiny sum, `eval(left)` calls our wrapper's `deref` method to reach the first child. We could check there.
+
+Our own version of the attribute does one extra thing in debug builds. It sets a thread-local flag while the annotated function runs. If `deref` finds the flag clear, it panics on the spot.
+
+This check can miss an unannotated recursive helper if its caller has already set the flag. That's why it helps to test the helper directly.
+
+## Putting StackSafe to the test
+
+We [packaged the attribute and wrapper as StackSafe](https://github.com/fast/stacksafe/commit/fc834d5f0c100f3d894ff3a5b4f94727266d7afe). The `#[stacksafe]` attribute checks the stack in functions like `eval`. The `StackSafe<T>` wrapper handles the recursive calls in `Clone`, `PartialEq` and `Drop`.
+
+Our original `Recursive<T>` always held a `Box<T>`. The library lets you choose what to wrap, so `Recursive<Expr>` becomes `StackSafe<Box<Expr>>`.
+
+```rust {6,9}
+use stacksafe::{StackSafe, stacksafe};
+
+#[derive(Clone, PartialEq)]
+enum Expr {
+    Number(i64),
+    Add(StackSafe<Box<Expr>>, StackSafe<Box<Expr>>),
 }
 
 #[stacksafe]
-fn safe_tree_sum(tree: &BinaryTree) -> i32 {
-    match tree {
-        BinaryTree::Leaf(value) => *value,
-        BinaryTree::Node { value, left, right } => {
-            // Works fine - properly protected
-            value + safe_tree_sum(left) + safe_tree_sum(right)
-        }
+fn eval(expr: &Expr) -> i64 {
+    match expr {
+        Expr::Number(n) => *n,
+        Expr::Add(left, right) => eval(left) + eval(right),
     }
 }
 ```
 
-This debug-time check helps you identify all potential stack overflow locations during development, rather than discovering them in production when they cause crashes.
+In the loop that builds the tree, we added `.into()` to each `Box::new(...)` to wrap the box. The body of `eval` stayed the same because Rust dereferences both layers for us.
 
-### Adopting `StackSafe` in Existing Code
+To try the debug check, we took `#[stacksafe]` off `eval` and called it directly. Evaluating `1` still worked. Evaluating `1 + 1` failed at `eval(left)`, the first access to a child.
 
-Converting existing recursive code is straightforward. Here's a real-world example:
-
-**Before** (crash-prone):
-
-```rust
-#[derive(Debug, Clone)]
-pub enum JsonValue {
-    Object(HashMap<String, JsonValue>),
-    Array(Vec<JsonValue>),
-    String(String),
-    Number(f64),
-}
-
-fn parse_json(input: &str) -> JsonValue {
-    parse_value(&mut tokenize(input))
-}
-
-fn stringify(value: &JsonValue) -> String {
-    match value {
-        JsonValue::Object(map) => {
-            let items: Vec<_> = map.iter()
-                .map(|(k, v)| format!("\"{}\":{}", k, stringify(v)))
-                .collect();
-            format!("{{{}}}", items.join(","))
-        }
-        // ...other cases
-    }
-}
+```text
+`StackSafe` should only be accessed within a stack-safe context
+help: add `#[stacksafe::stacksafe]` to the function containing this access
 ```
 
-**After** (stack-safe):
+With the attribute back in place, `1 + 1` returned `2`. On the same 256 KiB stack, we could evaluate all 50,000 terms, clone the tree, compare the two copies, and drop them both.
 
-```rust
-use stacksafe::{stacksafe, StackSafe};
+## Further reading
 
-#[derive(Debug, Clone)]
-pub enum JsonValue {
-    Object(HashMap<String, StackSafe<JsonValue>>),  // Wrap recursive fields
-    Array(Vec<StackSafe<JsonValue>>),               // Wrap recursive fields
-    String(String),
-    Number(f64),
-}
-
-fn parse_json(input: &str) -> JsonValue {
-    parse_value(&mut tokenize(input))
-}
-
-#[stacksafe]  // Add attribute to recursive functions
-fn stringify(value: &JsonValue) -> String {
-    match value {
-        JsonValue::Object(map) => {
-            let items: Vec<_> = map.iter()
-                .map(|(k, v)| format!("\"{}\":{}", k, stringify(v)))
-                .collect();
-            format!("{{{}}}", items.join(","))
-        }
-        // ...other cases
-    }
-}
-```
-
-The changes are minimal, but the result is a completely stack-safe JSON processor that can handle arbitrarily deep nesting.
-
-## Conclusion
-
-`StackSafe` eliminates the fundamental tension between writing elegant recursive code and avoiding stack overflows. By handling both recursive functions and data structures comprehensively, it lets you focus on algorithm logic rather than stack management.
-
-- **Simple adoption**: Add `#[stacksafe]` to functions and `StackSafe<T>` to recursive fields
-- **Complete protection**: Covers both function calls and trait operations
-
-## Resources
-
-- Crate: https://crates.io/crates/stacksafe
-- Documents: https://docs.rs/stacksafe
-- GitHub: https://github.com/fast/stacksafe
+- [StackSafe on crates.io](https://crates.io/crates/stacksafe)
+- [StackSafe documentation](https://docs.rs/stacksafe/)
+- [StackSafe on GitHub](https://github.com/fast/stacksafe)
+- [The recursive crate](https://docs.rs/recursive/latest/recursive/)
